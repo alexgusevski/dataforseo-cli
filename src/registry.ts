@@ -1,6 +1,6 @@
 import * as fs from "fs";
 import { Command } from "commander";
-import { call, CliError, statusLine } from "./client";
+import { call, CliError, SpendLimitError, statusLine } from "./client";
 import { render } from "./output";
 import { genericRows, Row, TrimOptions } from "./trim";
 
@@ -108,7 +108,7 @@ export function callOptions(cmd: Command): Command {
 export function fail(e: any): never {
   const msg = e instanceof CliError ? e.message : e?.message || String(e);
   console.error(`Error: ${msg}`);
-  process.exit(1);
+  process.exit(e instanceof SpendLimitError ? 4 : 1);
 }
 
 export function callOpts(opts: any, ttl: number) {

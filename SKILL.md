@@ -74,6 +74,12 @@ dataforseo-cli languages swedish --api labs
 
 Every call prints its real cost on stderr. Before a call the CLI estimates its cost from the account's own price list (`dataforseo-cli prices <filter>`) and refuses it if the estimate exceeds the cap:
 
+- The shared daily cap defaults to $5.00 and resets at midnight in Europe/Stockholm. Set it with `dataforseo-cli config daily_cap_usd <usd>` or override it with `DATAFORSEO_DAILY_CAP`. A request whose estimate exceeds the remaining daily budget exits with code 4. Unpriced requests that could incur a charge are also refused.
+- All processes sharing the ledger share its spend. The default is `~/.config/dataforseo-cli/spend-ledger.jsonl`. Use `dataforseo-cli config ledger <path>` or `DATAFORSEO_LEDGER` to choose a shared file. Use the same ledger and daily cap across stages. `DATAFORSEO_CALLER` labels charges and defaults to the working directory. `DATAFORSEO_RUN_CAP` adds a per-process cap within the remaining daily budget.
+- The ledger locks briefly to check the cap and reserve the estimate, then again to record the charge. HTTP requests can run in parallel. A waiter clears locks whose local process is gone or whose age exceeds 30 seconds, and gives up after about 30 seconds.
+- `dataforseo-cli spend` shows today's spend and seven calendar days of totals by day, endpoint, and caller in TSV. Cache hits are free. Open reservations count toward the cap. After ten minutes without settlement, their estimates also appear in spend totals. A response settles at the reported charge, which may be higher. A lost response settles at the estimate.
+- On 8 Dec 2026, two stages with separate $8 caps spent $12.84 on 13,711 SERP searches, and total account spend reached $20.91.
+
 - `--max-cost <usd>` per call (default: `max_cost` from config, else **$1**).
 - `dataforseo-cli config session_cap 2` refuses calls once the session total would pass $2. `dataforseo-cli session` shows the running total (a session ends after 6 idle hours; `session --reset` starts a new one).
 - `dataforseo-cli config max_cost 0.5` changes the per-call default.
@@ -111,7 +117,7 @@ Missing data prints as an empty cell, never 0. Commands that take a keyword list
 | Command | What it returns | Columns |
 |---|---|---|
 | `locations [search] --api <api>` / `languages [search] --api <api>` | Location and language codes (free, cached 30 days) | code, name, country, type / name, code |
-| `status`, `balance`, `prices [filter]`, `session [--reset]`, `config [key] [value]` | Credentials check, balance and subscriptions, price list, spend, settings | |
+| `status`, `balance`, `prices [filter]`, `spend`, `session [--reset]`, `config [key] [value]` | Credentials check, balance and subscriptions, price list, spend, settings | |
 | `--print-cache` | Number and size of cached responses | |
 
 ### `serp`

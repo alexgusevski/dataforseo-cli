@@ -10,12 +10,16 @@ interface Config {
   password: string;
   max_cost?: number;
   session_cap?: number;
+  daily_cap_usd?: number;
+  ledger?: string;
 }
 
 // Non-secret settings that `dataforseo-cli config` may read and change.
 export const SETTINGS: Record<string, string> = {
   max_cost: "Refuse any single call whose estimated cost exceeds this many USD (default 1)",
   session_cap: "Refuse calls once the session total would exceed this many USD (default: no cap)",
+  daily_cap_usd: "Shared daily spend cap in USD (default 5, Europe/Stockholm)",
+  ledger: "Shared spend ledger path (default ~/.config/dataforseo-cli/spend-ledger.jsonl)",
 };
 
 function readConfig(): Partial<Config> {
@@ -31,11 +35,38 @@ export function getSetting(key: string): number | undefined {
   return typeof v === "number" ? v : undefined;
 }
 
-export function setSetting(key: string, value: number | undefined): void {
+export function ledgerPath(): string {
+  const file = process.env.DATAFORSEO_LEDGER ?? readConfig().ledger ?? path.join(CONFIG_DIR, "spend-ledger.jsonl");
+  if (typeof file !== "string" || !file.trim()) throw new Error("DATAFORSEO_LEDGER or config ledger must be a file path");
+  return path.resolve(file.startsWith("~/") ? path.join(os.homedir(), file.slice(2)) : file);
+}
+
+function capValue(value: unknown, name: string): number {
+  const cap = typeof value === "string" && value.trim() ? Number(value) : value;
+  if (typeof cap !== "number" || !Number.isFinite(cap) || cap < 0) {
+    throw new Error(`${name} must be a finite, non-negative amount in USD`);
+  }
+  return cap;
+}
+
+export function dailyCap(): number {
+  return capValue(process.env.DATAFORSEO_DAILY_CAP ?? readConfig().daily_cap_usd ?? 5, "DATAFORSEO_DAILY_CAP or daily_cap_usd");
+}
+
+export function runCap(): number | undefined {
+  const value = process.env.DATAFORSEO_RUN_CAP;
+  return value === undefined ? undefined : capValue(value, "DATAFORSEO_RUN_CAP");
+}
+
+export function getLedgerSetting(): string | undefined {
+  return readConfig().ledger;
+}
+
+export function setSetting(key: string, value: number | string | undefined): void {
   if (!(key in SETTINGS)) throw new Error(`Unknown setting "${key}". Known: ${Object.keys(SETTINGS).join(", ")}`);
   const config: any = readConfig();
   if (value === undefined) delete config[key];
-  else config[key] = value;
+  else config[key] = key === "daily_cap_usd" ? capValue(value, key) : value;
   fs.mkdirSync(CONFIG_DIR, { recursive: true });
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), { mode: 0o600 });
 }

@@ -1,9 +1,10 @@
 import { Command } from "commander";
 import { call, CliError } from "../client";
-import { getSetting, setSetting, SETTINGS } from "../config";
+import { getLedgerSetting, getSetting, ledgerPath, setSetting, SETTINGS } from "../config";
 import { emit, fail, outputOptions } from "../registry";
 import { flatten as flattenPrices, savePrices } from "../prices";
 import { readSession, resetSession } from "../session";
+import { readLedger, spendRows } from "../ledger";
 import { results } from "../trim";
 
 const sub = (d: string | undefined) => {
@@ -85,20 +86,36 @@ export function registerAccount(program: Command): void {
     });
 
   program
+    .command("spend")
+    .description("Shared spend today and over the last seven Stockholm calendar days (USD)")
+    .action(() => {
+      try {
+        emit({ rows: spendRows(readLedger(ledgerPath())) }, { quiet: true }, 0);
+      } catch (e) {
+        fail(e);
+      }
+    });
+
+  program
     .command("config")
     .description(`Show or change settings: ${Object.keys(SETTINGS).join(", ")} (credentials are never shown)`)
     .argument("[key]")
-    .argument("[value]", "Number, or 'unset'")
+    .argument("[value]", "USD amount, ledger path, or 'unset'")
     .action((key: string | undefined, value: string | undefined) => {
       try {
         if (key && value !== undefined) {
-          const num = value === "unset" ? undefined : parseFloat(value);
-          if (num !== undefined && isNaN(num)) throw new CliError(`${key} needs a number (USD) or 'unset'`);
-          setSetting(key, num);
+          if (value === "unset") setSetting(key, undefined);
+          else if (key === "ledger" || key === "daily_cap_usd") setSetting(key, value);
+          else {
+            const num = parseFloat(value);
+            if (isNaN(num)) throw new CliError(`${key} needs a number (USD) or 'unset'`);
+            setSetting(key, num);
+          }
         }
         for (const [k, desc] of Object.entries(SETTINGS)) {
           if (key && k !== key) continue;
-          console.log(`${k}=${getSetting(k) ?? "(default)"}\t${desc}`);
+          const setting = k === "ledger" ? getLedgerSetting() : getSetting(k);
+          console.log(`${k}=${setting ?? "(default)"}\t${desc}`);
         }
       } catch (e) {
         fail(e);

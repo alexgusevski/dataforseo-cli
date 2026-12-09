@@ -15,6 +15,7 @@ program
     `
 Start here:
   dataforseo-cli status                          credentials configured? (free)
+  dataforseo-cli spend                           shared daily spend and seven-day totals (offline)
   dataforseo-cli <group> --help                  commands in a group, e.g. serp, labs, merchant
   dataforseo-cli <group> <command> --help        flags and output columns
 

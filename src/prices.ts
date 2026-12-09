@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import { randomUUID } from "crypto";
 
 // The account's price list comes free with appendix/user_data. We keep only the
 // `price` tree (no login or balance) and refresh it once a day.
@@ -15,11 +16,17 @@ export interface Price {
 }
 
 export function savePrices(price: any): void {
+  const pending = `${FILE}.${randomUUID()}.tmp`;
   try {
     fs.mkdirSync(path.dirname(FILE), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(FILE, JSON.stringify(price), { mode: 0o600 });
+    fs.writeFileSync(pending, JSON.stringify(price), { mode: 0o600 });
+    fs.renameSync(pending, FILE);
   } catch {
-    // non-fatal
+    try {
+      fs.rmSync(pending, { force: true });
+    } catch {
+      // The price cache is optional.
+    }
   }
 }
 
@@ -35,7 +42,7 @@ export function cachedPrices(): any | null {
 
 // Walk the price tree along the endpoint path, skipping segments the tree does not
 // split on (e.g. "google" in serp/google/organic/live/advanced).
-export function priceFor(tree: any, endpoint: string): Price | null {
+export function priceFor(tree: any, endpoint: string, priority = "priority_normal"): Price | null {
   if (!tree) return null;
   let node = tree;
   for (const seg of endpoint.split("/")) {
@@ -43,7 +50,7 @@ export function priceFor(tree: any, endpoint: string): Price | null {
   }
   for (const k of ["", "advanced", "live", "regular"]) {
     const n = k ? node?.[k] : node;
-    const lines: PriceLine[] | undefined = n?.priority_normal;
+    const lines: PriceLine[] | undefined = n?.[priority];
     if (Array.isArray(lines)) {
       const sum = (t: string) => lines.filter((l) => l.cost_type === t).reduce((a, l) => a + l.cost, 0);
       return { perRequest: sum("per_request"), perResult: sum("per_result") };
@@ -54,15 +61,30 @@ export function priceFor(tree: any, endpoint: string): Price | null {
 
 // Estimated USD for a body (array of tasks). Per-result prices assume `limit` results (100 if unset).
 export function estimate(tree: any, endpoint: string, body: any): number | null {
-  const price = priceFor(tree, endpoint);
-  if (!price) return null;
+  // This path has a separate price leaf from content parsing of an existing crawl.
+  const pricePath = endpoint === "on_page/content_parsing/live" ? "on_page/content_parsing_live" : endpoint;
   const tasks: any[] = Array.isArray(body) ? body : body ? [body] : [{}];
   let total = 0;
   for (const t of tasks) {
-    const n = typeof t?.limit === "number" ? t.limit : 100;
-    total += price.perRequest + (price.perResult ? price.perResult * n : 0);
+    const queued = endpoint.endsWith("/task_post");
+    const price = priceFor(tree, pricePath, queued && t?.priority === 2 ? "priority_high" : "priority_normal");
+    if (!price) return null;
+    const limit = endpoint === "on_page/task_post" ? t?.max_crawl_pages : t?.limit;
+    const n = typeof limit === "number" && limit > 0 ? limit : 100;
+    let requestCost = price.perRequest;
+    if (endpoint.startsWith("serp/google/organic/")) {
+      // Google Organic is billed by pages of ten, with extra charges for these request flags.
+      const pages = Math.max(1, Math.ceil((t?.depth ?? 10) / 10), t?.max_crawl_pages ?? 0);
+      const extraPage = t?.resolve_poisoned_results === true ? 1 : 0;
+      const featureCost = queued ? 0.0006 : 0.002;
+      requestCost *= pages + extraPage;
+      if (t?.load_async_ai_overview === true) requestCost += featureCost;
+      if (t?.calculate_rectangles === true) requestCost += featureCost;
+      requestCost += Math.max(0, t?.people_also_ask_click_depth ?? 0) * 0.00015;
+    }
+    total += requestCost + price.perResult * n;
   }
-  return Math.round(total * 1e6) / 1e6;
+  return Math.round(total * 1e9) / 1e9;
 }
 
 // Flat "path = price" lines for `dataforseo-cli prices`.

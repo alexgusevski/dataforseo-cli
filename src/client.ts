@@ -1,14 +1,17 @@
 import * as fs from "fs";
-import { getAuthHeader, getSetting } from "./config";
+import { randomUUID } from "crypto";
+import { dailyCap, getAuthHeader, getSetting, ledgerPath, runCap } from "./config";
 import * as cache from "./cache";
 import { lookup, normalisePath, queuePaths, hasLive } from "./endpoints";
 import { cachedPrices, estimate, savePrices } from "./prices";
 import { addCost, readSession } from "./session";
+import { pendingSpend, spendDay, spendUnits, spentOn, usd, withLedgerLock } from "./ledger";
 
 const BASE = "https://api.dataforseo.com/v3";
 const DEFAULT_MAX_COST = 1;
 
 export class CliError extends Error {}
+export class SpendLimitError extends CliError {}
 
 export interface CallOptions {
   ttlHours?: number; // 0 = never cache
@@ -27,6 +30,7 @@ export interface CallResult {
 
 // Per-process totals, printed as one stderr line when the command finishes.
 export const tally = { cost: 0, calls: 0, cached: 0 };
+let runReserved = 0;
 
 // --- Errors -----------------------------------------------------------------
 
@@ -68,10 +72,10 @@ function checkResponse(data: any, endpoint: string): void {
 
 // --- HTTP ---------------------------------------------------------------------
 
-async function http(method: string, endpoint: string, body?: unknown): Promise<any> {
+async function http(method: string, endpoint: string, authorization: string, body?: unknown): Promise<any> {
   const opts: RequestInit = {
     method,
-    headers: { Authorization: getAuthHeader(), "Content-Type": "application/json" },
+    headers: { Authorization: authorization, "Content-Type": "application/json" },
     signal: AbortSignal.timeout(180_000),
   };
   if (method === "POST") opts.body = JSON.stringify(body ?? []);
@@ -95,23 +99,17 @@ async function http(method: string, endpoint: string, body?: unknown): Promise<a
 async function priceTree(): Promise<any | null> {
   const cached = cachedPrices();
   if (cached) return cached;
-  try {
-    const data = await http("GET", "appendix/user_data");
-    const price = data?.tasks?.[0]?.result?.[0]?.price;
-    if (price) savePrices(price);
-    return price ?? null;
-  } catch {
-    return null;
-  }
+  const { response } = await request("GET", "appendix/user_data");
+  const price = response?.tasks?.[0]?.result?.[0]?.price;
+  if (price) savePrices(price);
+  return price ?? null;
 }
 
 export async function estimateCost(endpoint: string, body: unknown): Promise<number | null> {
   return estimate(await priceTree(), endpoint, body);
 }
 
-async function guard(endpoint: string, body: unknown, maxCost?: number): Promise<void> {
-  const est = await estimateCost(endpoint, body);
-  if (est === null) return;
+function guardPost(est: number, maxCost: number | undefined, sessionReserved: () => number): void {
   const cap = maxCost ?? getSetting("max_cost") ?? DEFAULT_MAX_COST;
   if (est > cap) {
     throw new CliError(
@@ -120,12 +118,86 @@ async function guard(endpoint: string, body: unknown, maxCost?: number): Promise
   }
   const sessionCap = getSetting("session_cap");
   if (sessionCap !== undefined) {
-    const s = readSession();
-    if (s.total + est > sessionCap) {
+    const spend = spendUnits(readSession().total) + sessionReserved();
+    if (spend + spendUnits(est) > spendUnits(sessionCap)) {
       throw new CliError(
-        `Session spend $${s.total.toFixed(4)} + estimated $${est.toFixed(4)} exceeds session_cap $${sessionCap}. Reset with: dataforseo-cli session --reset`
+        `Session spend $${usd(spend).toFixed(4)} + estimated $${est.toFixed(4)} exceeds session_cap $${sessionCap}. Reset with: dataforseo-cli session --reset`
       );
     }
+  }
+}
+
+function reportedCost(response: any): number {
+  const cost = response?.cost ?? (Array.isArray(response?.tasks)
+    ? response.tasks.reduce((total: number, task: any) => total + (task?.cost ?? 0), 0)
+    : 0);
+  return typeof cost === "number" && Number.isFinite(cost) && cost > 0 ? cost : 0;
+}
+
+async function request(method: string, endpoint: string, body?: unknown, maxCost?: number): Promise<CallResult> {
+  const path = new URL(`${BASE}/${endpoint}`).pathname;
+  if (!path.startsWith("/v3/") || /%(?:2f|5c)/i.test(path)) throw new CliError(`Invalid API endpoint ${endpoint}`);
+  const pricePath = decodeURIComponent(path.slice(4));
+  const known = lookup(pricePath);
+  const taskGet = method === "GET" && !!known?.key.includes("/task_get/");
+  const free = method === "GET" && (taskGet ||
+    (!!known && /\/(?:locations(?:_and_languages)?|languages|categories|tasks_ready|tasks_fixed)(?:\/[^/]+)?$/.test(pricePath)) ||
+    /^(?:appendix\/(?:user_data|errors|status)|on_page\/summary\/[^/]+)$/.test(pricePath));
+  // Price discovery itself is free and goes through the same ledger path.
+  const est = free ? 0 : await estimateCost(pricePath, body);
+  const cap = dailyCap();
+  const runLimit = runCap();
+  const authorization = getAuthHeader();
+
+  const file = ledgerPath();
+  const reservation = await withLedgerLock(file, (record, read) => {
+    const now = new Date();
+    const entries = read();
+    const spent = spentOn(entries, spendDay(now));
+    const dayBudget = `Spent today $${usd(spent).toFixed(6)}, daily cap $${cap} (Europe/Stockholm)`;
+    if (est === null || !Number.isFinite(est) || est < 0) {
+      throw new SpendLimitError(`Cannot estimate the cost of ${pricePath}. ${dayBudget}. Check the account price list with dataforseo-cli prices.`);
+    }
+    const units = spendUnits(est);
+    if (est > 0 && units + spent > spendUnits(cap)) {
+      throw new SpendLimitError(
+        `Daily spend cap exceeded. ${dayBudget}, estimated request $${est.toFixed(6)}. ` +
+        "Raise it with DATAFORSEO_DAILY_CAP or dataforseo-cli config daily_cap_usd <usd>."
+      );
+    }
+    const runSpend = spendUnits(tally.cost) + runReserved;
+    if (est > 0 && runLimit !== undefined && runSpend + units > spendUnits(runLimit)) {
+      throw new SpendLimitError(
+        `Run spend cap exceeded. Run spend $${usd(runSpend).toFixed(6)}, run cap $${runLimit}, estimated request $${est.toFixed(6)}. ` +
+        `${dayBudget}. Raise the run cap with DATAFORSEO_RUN_CAP.`
+      );
+    }
+    if (method === "POST") guardPost(est, maxCost, () => pendingSpend(entries, now));
+    const reservation = {
+      type: "reservation" as const, id: randomUUID(), estimate: est, pid: process.pid,
+      timestamp: now.toISOString(), endpoint: pricePath, caller: process.env.DATAFORSEO_CALLER ?? process.cwd(),
+    };
+    record(reservation);
+    runReserved += units;
+    return reservation;
+  });
+
+  const { id, timestamp, caller, estimate: reserved } = reservation;
+  let cost = reserved;
+  try {
+    const response = await http(method, endpoint, authorization, body);
+    // Task retrieval repeats the posting cost, including when run in a separate CLI.
+    cost = taskGet ? 0 : reportedCost(response);
+    return { response, cost, cached: false };
+  } finally {
+    await withLedgerLock(file, (record) => {
+      record({ timestamp, endpoint: pricePath, cost, caller, cached: false, reservationId: id });
+      runReserved -= spendUnits(reserved);
+      if (cost > 0) {
+        addCost(cost);
+        tally.cost += cost;
+      }
+    });
   }
 }
 
@@ -133,10 +205,10 @@ async function guard(endpoint: string, body: unknown, maxCost?: number): Promise
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function runQueued(endpoint: string, body: unknown, timeoutSec: number): Promise<any> {
+async function runQueued(endpoint: string, body: unknown, timeoutSec: number, maxCost?: number): Promise<CallResult> {
   const q = queuePaths(endpoint);
   if (!q) throw new CliError(`${endpoint} has no queue (task_post) mode; drop --queue.`);
-  const posted = await http("POST", q.post, body);
+  const { response: posted, cost } = await request("POST", q.post, body, maxCost);
   checkResponse(posted, q.post);
   const ids: string[] = (posted.tasks || []).filter((t: any) => t.status_code < 40000).map((t: any) => t.id);
   process.stderr.write(`queued ${ids.length} task(s); polling up to ${timeoutSec}s\n`);
@@ -155,7 +227,7 @@ async function runQueued(endpoint: string, body: unknown, timeoutSec: number): P
     wait = Math.min(wait + 2000, 10000);
     for (const id of ids) {
       if (done.has(id)) continue;
-      const got = await http("GET", q.get(id));
+      const { response: got } = await request("GET", q.get(id));
       const task = got?.tasks?.[0];
       // 40601 = handed to crawler, 40602 = in queue: keep waiting
       if (task && (task.status_code === 40601 || task.status_code === 40602)) continue;
@@ -163,12 +235,16 @@ async function runQueued(endpoint: string, body: unknown, timeoutSec: number): P
     }
   }
   return {
-    ...posted,
-    tasks: ids.map((id) => {
-      const t = done.get(id);
-      const p = posted.tasks.find((x: any) => x.id === id);
-      return { ...t, cost: (p?.cost ?? 0) + (t?.cost ?? 0) };
-    }),
+    response: {
+      ...posted,
+      tasks: ids.map((id) => {
+        const t = done.get(id);
+        const p = posted.tasks.find((x: any) => x.id === id);
+        return { ...t, cost: (p?.cost ?? 0) + (t?.cost ?? 0) };
+      }),
+    },
+    cost,
+    cached: false,
   };
 }
 
@@ -198,28 +274,22 @@ export async function call(rawPath: string, body?: unknown, opts: CallOptions = 
     return { response: hit, cost: 0, cached: true };
   }
 
-  if (method === "POST") await guard(useQueue ? queuePaths(endpoint)!.post : endpoint, tasks, opts.maxCost);
-
-  let response: any;
+  let result: CallResult;
   if (useQueue) {
-    response = await runQueued(endpoint, tasks, opts.timeoutSec ?? 600);
+    result = await runQueued(endpoint, tasks, opts.timeoutSec ?? 600, opts.maxCost);
   } else {
     if (endpoint.endsWith("/task_post") && !hasLive(endpoint)) {
       throw new CliError(`${endpoint}: unknown endpoint. List endpoints with: dataforseo-cli api --list`);
     }
-    response = await http(method, endpoint, tasks);
+    result = await request(method, endpoint, tasks, opts.maxCost);
   }
+  const { response } = result;
   if (opts.rawFile) fs.writeFileSync(opts.rawFile, JSON.stringify(response));
   checkResponse(response, endpoint);
 
-  const cost = useQueue
-    ? (response.tasks || []).reduce((a: number, t: any) => a + (t?.cost ?? 0), 0)
-    : response.cost ?? 0;
-  if (cost > 0) addCost(cost);
-  tally.cost += cost;
   tally.calls++;
   if (ttl > 0) cache.setRequest(key, response);
-  return { response, cost, cached: false };
+  return result;
 }
 
 export function statusLine(rows: number | null): string {
