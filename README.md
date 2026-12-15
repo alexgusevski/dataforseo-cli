@@ -74,8 +74,9 @@ dataforseo-cli languages swedish --api labs
 
 Every call prints its real cost on stderr. Before a call the CLI estimates its cost from the account's own price list (`dataforseo-cli prices <filter>`) and refuses it if the estimate exceeds the cap:
 
-- The shared daily cap defaults to $5.00 and resets at midnight in Europe/Stockholm. Set it with `dataforseo-cli config daily_cap_usd <usd>` or override it with `DATAFORSEO_DAILY_CAP`. A request whose estimate exceeds the remaining daily budget exits with code 4. Unpriced requests that could incur a charge are also refused.
-- All processes sharing the ledger share its spend. The default is `~/.config/dataforseo-cli/spend-ledger.jsonl`. Use `dataforseo-cli config ledger <path>` or `DATAFORSEO_LEDGER` to choose a shared file. Use the same ledger and daily cap across stages. `DATAFORSEO_CALLER` labels charges and defaults to the working directory. `DATAFORSEO_RUN_CAP` adds a per-process cap within the remaining daily budget.
+- Before a paid request, set `DATAFORSEO_CALLER` or pass `--caller <tag>`. For example, `dfs --caller rank-check serp organic "kiwi varieties"` attributes the request to `rank-check`. Free account endpoints and cache hits work without a tag.
+- The shared daily cap is $3.00 and resets at midnight in Europe/Stockholm. `daily_cap_usd` and `DATAFORSEO_DAILY_CAP` can set a lower limit. Requests exceeding the remaining budget and requests without enough pricing information exit with code 4. A daily-cap refusal emits one JSON alert per Stockholm day and caller to `~/.config/dataforseo-cli/alerts.log` and stderr.
+- The default ledger is `~/.config/dataforseo-cli/spend-ledger.jsonl`. `dataforseo-cli config ledger <path>` and `DATAFORSEO_LEDGER` select the ledger on the spending host. `DATAFORSEO_RUN_CAP` adds a per-process limit. Use a single authoritative ledger for all hosts spending from the same account.
 - The ledger locks briefly to check the cap and reserve the estimate, then again to record the charge. HTTP requests can run in parallel. A waiter clears locks whose local process is gone or whose age exceeds 30 seconds, and gives up after about 30 seconds.
 - `dataforseo-cli spend` shows today's spend and seven calendar days of totals by day, endpoint, and caller in TSV. Cache hits are free. Open reservations count toward the cap. After ten minutes without settlement, their estimates also appear in spend totals. A response settles at the reported charge, which may be higher. A lost response settles at the estimate.
 - On 8 Dec 2026, two stages with separate $8 caps spent $12.84 on 13,711 SERP searches, and total account spend reached $20.91.
@@ -85,6 +86,12 @@ Every call prints its real cost on stderr. Before a call the CLI estimates its c
 - `dataforseo-cli config max_cost 0.5` changes the per-call default.
 
 Typical costs: SERP $0.002, Labs $0.012, Trends $0.001-0.011, Backlinks $0.024, Content Analysis $0.024, reviews/app/business queue tasks under $0.002. **Expensive**: Google Ads and Bing (`keywords *`) $0.09, LLM Mentions (`ai mentions`, `ai mention-metrics`, `ai top-*`) $0.10, `domain whois` $0.12, `apps *-listings` $0.10. Batch keywords into one call (`labs overview` takes up to 700, `labs difficulty` and `keywords volume` up to 1000). For volumes prefer `labs overview` ($0.012) over `keywords volume` (Google Ads, $0.09).
+
+### Python callers and a shared ledger across hosts
+
+Install `python/dfs_guard.py` at `~/.local/lib/dfs_guard.py` on each host. Python 3.9 or later can use the guard with its existing HTTP transport. Pass a fixed caller tag and a conservative USD ceiling to `guarded_call(endpoint, send, caller=..., ceiling=...)`. It calls `send(url)` once and returns the original response. Disable redirects and transport retries and place each retry inside its own guarded call. Task retrieval and account GETs use `method="GET"`. If the envelope has no usable cost, the guard accounts for the reservation ceiling.
+
+For clients on a second host, put the existing SSH host alias for the ledger host on one line in `~/.config/dataforseo-cli/ledger-ssh`. The `DATAFORSEO_LEDGER_SSH` environment variable can override that alias. Both clients use noninteractive SSH to run the installed Python guard on the ledger host and share its reservations, charges, and daily alerts. The ledger host keeps its local ledger setting. DFS credentials and request bodies stay on the client. If the SSH ledger is unavailable, the request stops before vendor HTTP. `dfs spend` reads the configured authoritative ledger.
 
 ## Live vs queue
 

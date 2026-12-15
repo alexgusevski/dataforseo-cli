@@ -1,17 +1,23 @@
 import * as fs from "fs";
 import { randomUUID } from "crypto";
-import { dailyCap, getAuthHeader, getSetting, ledgerPath, runCap } from "./config";
+import { alertsPath, dailyCap, getAuthHeader, getSetting, ledgerPath, ledgerSsh, runCap } from "./config";
 import * as cache from "./cache";
 import { lookup, normalisePath, queuePaths, hasLive } from "./endpoints";
 import { cachedPrices, estimate, savePrices } from "./prices";
 import { addCost, readSession } from "./session";
-import { pendingSpend, spendDay, spendUnits, spentOn, usd, withLedgerLock } from "./ledger";
+import { alertDailyCap, budgetSpend, pendingSpend, spendUnits, usd, withLedgerLock } from "./ledger";
+import { remoteLedger, RemoteSpendLimitError } from "./remote-ledger";
 
 const BASE = "https://api.dataforseo.com/v3";
 const DEFAULT_MAX_COST = 1;
 
 export class CliError extends Error {}
 export class SpendLimitError extends CliError {}
+class DailyCapError extends SpendLimitError {
+  constructor(message: string, readonly timestamp: Date, readonly spend: number) {
+    super(message);
+  }
+}
 
 export interface CallOptions {
   ttlHours?: number; // 0 = never cache
@@ -77,6 +83,7 @@ async function http(method: string, endpoint: string, authorization: string, bod
     method,
     headers: { Authorization: authorization, "Content-Type": "application/json" },
     signal: AbortSignal.timeout(180_000),
+    redirect: "error",
   };
   if (method === "POST") opts.body = JSON.stringify(body ?? []);
   let res: Response;
@@ -127,11 +134,14 @@ function guardPost(est: number, maxCost: number | undefined, sessionReserved: ()
   }
 }
 
-function reportedCost(response: any): number {
-  const cost = response?.cost ?? (Array.isArray(response?.tasks)
-    ? response.tasks.reduce((total: number, task: any) => total + (task?.cost ?? 0), 0)
-    : 0);
-  return typeof cost === "number" && Number.isFinite(cost) && cost > 0 ? cost : 0;
+function reportedCost(response: any): number | undefined {
+  const money = (cost: unknown): cost is number => typeof cost === "number" && Number.isFinite(cost) && cost >= 0;
+  if (money(response?.cost)) return response.cost;
+  const tasks = response?.tasks;
+  if (Array.isArray(tasks) && tasks.length && tasks.every((task) => money(task?.cost))) {
+    const cost = tasks.reduce((total, task) => total + task.cost, 0);
+    if (money(cost)) return cost;
+  }
 }
 
 async function request(method: string, endpoint: string, body?: unknown, maxCost?: number): Promise<CallResult> {
@@ -140,64 +150,114 @@ async function request(method: string, endpoint: string, body?: unknown, maxCost
   const pricePath = decodeURIComponent(path.slice(4));
   const known = lookup(pricePath);
   const taskGet = method === "GET" && !!known?.key.includes("/task_get/");
-  const free = method === "GET" && (taskGet ||
+  const appendix = /^appendix\/.+/.test(pricePath);
+  const free = (appendix && (method === "GET" || known?.ep.m === method)) || method === "GET" && (taskGet ||
     (!!known && /\/(?:locations(?:_and_languages)?|languages|categories|tasks_ready|tasks_fixed)(?:\/[^/]+)?$/.test(pricePath)) ||
-    /^(?:appendix\/(?:user_data|errors|status)|on_page\/summary\/[^/]+)$/.test(pricePath));
+    /^on_page\/summary\/[^/]+$/.test(pricePath));
+  const tag = process.env.DATAFORSEO_CALLER?.trim();
+  if (tag && /[\x00-\x1f\x7f]/.test(tag)) throw new CliError("Caller tag must be a single line without control characters.");
+  if (!tag && !free) throw new CliError("Paid DataForSEO requests require --caller <tag> or DATAFORSEO_CALLER.");
+  const caller = tag || "free";
   // Price discovery itself is free and goes through the same ledger path.
-  const est = free ? 0 : await estimateCost(pricePath, body);
+  const estimate = free ? 0 : await estimateCost(pricePath, body);
   const cap = dailyCap();
   const runLimit = runCap();
   const authorization = getAuthHeader();
+  const ssh = ledgerSsh();
 
   const file = ledgerPath();
-  const reservation = await withLedgerLock(file, (record, read) => {
+  function verifiedEstimate(dayBudget: string): number {
+    if (estimate === null || !Number.isFinite(estimate) || (!free && spendUnits(estimate) <= 0)) {
+      throw new SpendLimitError(`Cannot estimate the cost of ${pricePath}. ${dayBudget}Check the account price list with dataforseo-cli prices.`);
+    }
+    return estimate;
+  }
+  function guardRun(estimated: number, dayBudget: string) {
+    const runSpend = spendUnits(tally.cost) + runReserved;
+    if (estimated > 0 && runLimit !== undefined && runSpend + spendUnits(estimated) > spendUnits(runLimit)) {
+      throw new SpendLimitError(
+        `Run spend cap exceeded. Run spend $${usd(runSpend).toFixed(6)}, run cap $${runLimit}, estimated request $${estimated.toFixed(6)}. ` +
+        `${dayBudget}Raise the run cap with DATAFORSEO_RUN_CAP.`
+      );
+    }
+  }
+
+  async function reserveRemote(host: string) {
+    const est = verifiedEstimate("");
+    const pending = !free && method === "POST" && getSetting("session_cap") !== undefined
+      ? pendingSpend((await remoteLedger(host, { action: "read" })).entries, new Date()) : 0;
+    guardRun(est, "");
+    if (!free && method === "POST") guardPost(est, maxCost, () => pending);
+    runReserved += spendUnits(est);
+    try {
+      const { id } = await remoteLedger(host, { action: "reserve", caller, endpoint: pricePath, estimate: est, cap });
+      return { id, estimate: est };
+    } catch (error) {
+      runReserved -= spendUnits(est);
+      if (error instanceof RemoteSpendLimitError) throw new SpendLimitError(error.message);
+      throw error;
+    }
+  }
+
+  const reservation = ssh !== undefined ? await reserveRemote(ssh) : await withLedgerLock(file, (record, read) => {
     const now = new Date();
     const entries = read();
-    const spent = spentOn(entries, spendDay(now));
+    const spent = budgetSpend(entries, now);
     const dayBudget = `Spent today $${usd(spent).toFixed(6)}, daily cap $${cap} (Europe/Stockholm)`;
-    if (est === null || !Number.isFinite(est) || est < 0) {
-      throw new SpendLimitError(`Cannot estimate the cost of ${pricePath}. ${dayBudget}. Check the account price list with dataforseo-cli prices.`);
+    if (!free && spent >= spendUnits(cap)) {
+      throw new DailyCapError(`Daily spend cap reached. ${dayBudget}.`, now, spent);
     }
+    const est = verifiedEstimate(dayBudget + ". ");
     const units = spendUnits(est);
     if (est > 0 && units + spent > spendUnits(cap)) {
-      throw new SpendLimitError(
-        `Daily spend cap exceeded. ${dayBudget}, estimated request $${est.toFixed(6)}. ` +
-        "Raise it with DATAFORSEO_DAILY_CAP or dataforseo-cli config daily_cap_usd <usd>."
+      throw new DailyCapError(
+        `Daily spend cap exceeded. ${dayBudget}, estimated request $${est.toFixed(6)}.`, now, spent,
       );
     }
-    const runSpend = spendUnits(tally.cost) + runReserved;
-    if (est > 0 && runLimit !== undefined && runSpend + units > spendUnits(runLimit)) {
-      throw new SpendLimitError(
-        `Run spend cap exceeded. Run spend $${usd(runSpend).toFixed(6)}, run cap $${runLimit}, estimated request $${est.toFixed(6)}. ` +
-        `${dayBudget}. Raise the run cap with DATAFORSEO_RUN_CAP.`
-      );
-    }
-    if (method === "POST") guardPost(est, maxCost, () => pendingSpend(entries, now));
+    guardRun(est, dayBudget + ". ");
+    if (!free && method === "POST") guardPost(est, maxCost, () => pendingSpend(entries, now));
     const reservation = {
       type: "reservation" as const, id: randomUUID(), estimate: est, pid: process.pid,
-      timestamp: now.toISOString(), endpoint: pricePath, caller: process.env.DATAFORSEO_CALLER ?? process.cwd(),
+      timestamp: now.toISOString(), endpoint: pricePath, caller,
     };
     record(reservation);
     runReserved += units;
     return reservation;
+  }).catch(async (error) => {
+    if (error instanceof DailyCapError) {
+      try {
+        await alertDailyCap(alertsPath(), error.timestamp, caller, pricePath, error.spend, cap);
+      } catch (alertError) {
+        throw new SpendLimitError(`${error.message} Could not write cap alert: ${(alertError as Error).message}`);
+      }
+    }
+    throw error;
   });
 
-  const { id, timestamp, caller, estimate: reserved } = reservation;
+  const { id, estimate: reserved } = reservation;
   let cost = reserved;
   try {
     const response = await http(method, endpoint, authorization, body);
     // Task retrieval repeats the posting cost, including when run in a separate CLI.
-    cost = taskGet ? 0 : reportedCost(response);
+    cost = taskGet ? 0 : (reportedCost(response) ?? reserved);
     return { response, cost, cached: false };
   } finally {
-    await withLedgerLock(file, (record) => {
-      record({ timestamp, endpoint: pricePath, cost, caller, cached: false, reservationId: id });
+    const trackSession = () => {
       runReserved -= spendUnits(reserved);
       if (cost > 0) {
         addCost(cost);
         tally.cost += cost;
       }
-    });
+    };
+    if (ssh !== undefined) {
+      await remoteLedger(ssh, { action: "settle", id, cost });
+      trackSession();
+    } else {
+      await withLedgerLock(file, (record) => {
+        record({ timestamp: new Date().toISOString(), endpoint: pricePath, cost, caller, cached: false, reservationId: id });
+        trackSession();
+      });
+    }
   }
 }
 

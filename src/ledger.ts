@@ -21,7 +21,7 @@ interface ReservationEntry {
   caller: string;
 }
 
-type LedgerEntry = SpendEntry | ReservationEntry;
+export type LedgerEntry = SpendEntry | ReservationEntry;
 
 const stockholm = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Europe/Stockholm",
@@ -98,6 +98,13 @@ export function spentOn(entries: LedgerEntry[], day: string): number {
   return accountedSpend(entries, Infinity).reduce((total, entry) => total + (
     !entry.cached && spendDay(new Date(entry.timestamp)) === day ? spendUnits(entry.cost) : 0
   ), 0);
+}
+
+export function budgetSpend(entries: LedgerEntry[], now: Date): number {
+  const day = spendDay(now);
+  const previousDayPending = pendingSpend(entries.filter((entry) =>
+    !isReservation(entry) || spendDay(new Date(entry.timestamp)) !== day), now);
+  return spentOn(entries, day) + previousDayPending;
 }
 
 export function spendRows(entries: LedgerEntry[], now = new Date()) {
@@ -237,9 +244,9 @@ async function acquireLock(lock: string): Promise<string> {
   }
 }
 
-export async function withLedgerLock<T>(
+async function withAppendLock<T>(
   file: string,
-  action: (record: (entry: LedgerEntry) => void, read: () => LedgerEntry[]) => T,
+  action: (append: (line: string) => void, file: string) => T,
 ): Promise<T> {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   // Resolve aliases through symlinked directories and existing ledger symlinks.
@@ -255,12 +262,12 @@ export async function withLedgerLock<T>(
     try {
       return action((entry) => {
         assertOwner();
-        const line = Buffer.from(JSON.stringify(entry) + "\n");
+        const line = Buffer.from(entry + "\n");
         if (fs.writeSync(fd, line) !== line.length) throw new Error(`Incomplete spend write to ${file}`);
         fs.fsyncSync(fd);
         // A process paused past the lock expiry may leave a reservation but must not send it.
         assertOwner();
-      }, () => readLedger(file));
+      }, file);
     } finally {
       fs.closeSync(fd);
     }
@@ -268,4 +275,29 @@ export async function withLedgerLock<T>(
     unlinkIfPresent(owner);
     removeEmptyLock(lock);
   }
+}
+
+export function withLedgerLock<T>(
+  file: string,
+  action: (record: (entry: LedgerEntry) => void, read: () => LedgerEntry[]) => T,
+): Promise<T> {
+  return withAppendLock(file, (append, resolved) => action(
+    (entry) => append(JSON.stringify(entry)), () => readLedger(resolved),
+  ));
+}
+
+export async function alertDailyCap(
+  file: string, now: Date, caller: string, endpoint: string, spent: number, cap: number,
+): Promise<void> {
+  const day = spendDay(now);
+  await withAppendLock(file, (append, resolved) => {
+    for (const line of fs.readFileSync(resolved, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      const alert = JSON.parse(line);
+      if (alert.day === day && alert.caller === caller) return;
+    }
+    const line = JSON.stringify({ timestamp: now.toISOString(), day, caller, endpoint, spend_usd: usd(spent), cap_usd: cap });
+    append(line);
+    process.stderr.write(line + "\n");
+  });
 }

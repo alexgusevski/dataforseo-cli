@@ -10,6 +10,7 @@
   "files": [
     "dist/",
     "data/",
+    "python/dfs_guard.py",
     "LICENSE",
     "README.md",
     "SKILL.md",
