@@ -1,10 +1,11 @@
 import { Command } from "commander";
 import { call, CliError } from "../client";
-import { getLedgerSetting, getSetting, ledgerPath, setSetting, SETTINGS } from "../config";
+import { getLedgerSetting, getSetting, ledgerPath, ledgerSsh, setSetting, SETTINGS } from "../config";
 import { emit, fail, outputOptions } from "../registry";
 import { flatten as flattenPrices, savePrices } from "../prices";
 import { readSession, resetSession } from "../session";
 import { readLedger, spendRows } from "../ledger";
+import { remoteLedger } from "../remote-ledger";
 import { results } from "../trim";
 
 const sub = (d: string | undefined) => {
@@ -88,9 +89,11 @@ export function registerAccount(program: Command): void {
   program
     .command("spend")
     .description("Shared spend today and over the last seven Stockholm calendar days (USD)")
-    .action(() => {
+    .action(async () => {
       try {
-        emit({ rows: spendRows(readLedger(ledgerPath())) }, { quiet: true }, 0);
+        const ssh = ledgerSsh();
+        const entries = ssh === undefined ? readLedger(ledgerPath()) : (await remoteLedger(ssh, { action: "read" })).entries;
+        emit({ rows: spendRows(entries) }, { quiet: true }, 0);
       } catch (e) {
         fail(e);
       }

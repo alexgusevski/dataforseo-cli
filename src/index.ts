@@ -7,6 +7,7 @@ const program = new Command();
 
 program
   .name("dataforseo-cli")
+  .option("--caller <tag>", "Caller tag required for paid requests (or set DATAFORSEO_CALLER)")
   .description(
     "Agent-friendly CLI for the whole DataForSEO v3 API: SERPs with AI Overviews, Trends, keywords, competitors, backlinks, Amazon, reviews, app stores, LLM mentions. Prints compact TSV, never raw API JSON."
   )
@@ -84,5 +85,10 @@ program
   });
 
 registerAll(program);
+
+program.hook("preAction", () => {
+  const { caller } = program.opts();
+  if (caller !== undefined) process.env.DATAFORSEO_CALLER = caller;
+});
 
 program.parseAsync();

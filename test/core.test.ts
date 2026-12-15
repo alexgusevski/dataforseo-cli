@@ -141,9 +141,14 @@ describe("prices", () => {
     expect(estimate(tree, "nope/x", [{}])).toBeNull();
   });
   it("includes Google Organic depth, priority, and requested SERP extras", () => {
-    const price = { serp: { task_post: { priority_high: [{ cost_type: "per_request", cost: 0.0012 }] } } };
+    const price = { serp: { task_post: {
+      priority_high: [{ cost_type: "per_request", cost: 0.0012 }],
+      priority_normal: [{ cost_type: "per_request", cost: 0.0006 }],
+    } } };
     const task = { depth: 30, priority: 2, load_async_ai_overview: true, people_also_ask_click_depth: 2 };
     expect(estimate(price, "serp/google/organic/task_post", [task])).toBeCloseTo(0.0045);
+    expect(estimate(price, "serp/google/news/task_post", [{ depth: 100, keyword: "example" }])).toBeCloseTo(0.006);
+    expect(estimate(price, "serp/google/organic/task_post", [{ depth: 20, keyword: "site:example.com" }])).toBeCloseTo(0.006);
   });
 });
 

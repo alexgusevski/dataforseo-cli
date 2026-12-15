@@ -18,7 +18,7 @@ interface Config {
 export const SETTINGS: Record<string, string> = {
   max_cost: "Refuse any single call whose estimated cost exceeds this many USD (default 1)",
   session_cap: "Refuse calls once the session total would exceed this many USD (default: no cap)",
-  daily_cap_usd: "Shared daily spend cap in USD (default 5, Europe/Stockholm)",
+  daily_cap_usd: "Shared daily spend cap in USD (maximum and default 3, Europe/Stockholm)",
   ledger: "Shared spend ledger path (default ~/.config/dataforseo-cli/spend-ledger.jsonl)",
 };
 
@@ -50,7 +50,18 @@ function capValue(value: unknown, name: string): number {
 }
 
 export function dailyCap(): number {
-  return capValue(process.env.DATAFORSEO_DAILY_CAP ?? readConfig().daily_cap_usd ?? 5, "DATAFORSEO_DAILY_CAP or daily_cap_usd");
+  return Math.min(3, capValue(process.env.DATAFORSEO_DAILY_CAP ?? readConfig().daily_cap_usd ?? 3, "DATAFORSEO_DAILY_CAP or daily_cap_usd"));
+}
+
+export const alertsPath = () => path.join(CONFIG_DIR, "alerts.log");
+
+export function ledgerSsh(): string | undefined {
+  if (process.env.DATAFORSEO_LEDGER_SSH !== undefined) return process.env.DATAFORSEO_LEDGER_SSH;
+  try {
+    return fs.readFileSync(path.join(CONFIG_DIR, "ledger-ssh"), "utf8").trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
 }
 
 export function runCap(): number | undefined {

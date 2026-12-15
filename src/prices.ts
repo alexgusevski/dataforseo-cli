@@ -9,6 +9,7 @@ const FILE = path.join(os.homedir(), ".cache", "dataforseo-cli", "prices.json");
 const TTL_MS = 24 * 3600 * 1000;
 
 type PriceLine = { cost_type: string; cost: number };
+const SEARCH_OPERATOR = /\b[a-z][a-z_]*:\S/i;
 
 export interface Price {
   perRequest: number;
@@ -70,17 +71,20 @@ export function estimate(tree: any, endpoint: string, body: any): number | null 
     const price = priceFor(tree, pricePath, queued && t?.priority === 2 ? "priority_high" : "priority_normal");
     if (!price) return null;
     const limit = endpoint === "on_page/task_post" ? t?.max_crawl_pages : t?.limit;
-    const n = typeof limit === "number" && limit > 0 ? limit : 100;
+    const n = typeof limit === "number" && limit > 0 ? limit
+      : Array.isArray(t?.targets) ? t.targets.length
+      : Array.isArray(t?.keywords) ? t.keywords.length : 100;
     let requestCost = price.perRequest;
-    if (endpoint.startsWith("serp/google/organic/")) {
-      // Google Organic is billed by pages of ten, with extra charges for these request flags.
+    if (endpoint.startsWith("serp/")) {
+      // SERP depth can require multiple billed pages even within one task.
       const pages = Math.max(1, Math.ceil((t?.depth ?? 10) / 10), t?.max_crawl_pages ?? 0);
       const extraPage = t?.resolve_poisoned_results === true ? 1 : 0;
-      const featureCost = queued ? 0.0006 : 0.002;
       requestCost *= pages + extraPage;
+      const featureCost = queued ? 0.0006 : 0.002;
       if (t?.load_async_ai_overview === true) requestCost += featureCost;
       if (t?.calculate_rectangles === true) requestCost += featureCost;
       requestCost += Math.max(0, t?.people_also_ask_click_depth ?? 0) * 0.00015;
+      if (endpoint.startsWith("serp/google/") && SEARCH_OPERATOR.test(t?.keyword ?? "")) requestCost *= 5;
     }
     total += requestCost + price.perResult * n;
   }

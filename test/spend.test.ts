@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readLedger, spendDay, spendRows, spentOn, spendUnits, SpendEntry, withLedgerLock } from "../src/ledger";
+import { budgetSpend, readLedger, spendDay, spendRows, spentOn, spendUnits, SpendEntry, withLedgerLock } from "../src/ledger";
 
 const endpoint = "serp/google/organic/live/advanced";
 const rate = [{ cost_type: "per_request", cost: 0.75 }];
@@ -60,7 +60,7 @@ afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 function node(args: string[], extraEnv: NodeJS.ProcessEnv = {}) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const env = { ...process.env, DFS_TEST_DIR: dir, DATAFORSEO_LEDGER: ledger, DATAFORSEO_DAILY_CAP: "5",
-      DATAFORSEO_RUN_CAP: undefined, DATAFORSEO_CALLER: undefined, ...extraEnv };
+      DATAFORSEO_RUN_CAP: undefined, DATAFORSEO_LEDGER_SSH: undefined, DATAFORSEO_CALLER: "test-run", ...extraEnv };
     execFile(process.execPath, ["-r", "ts-node/register/transpile-only", "-r", preload, ...args],
       { env, timeout: 10_000 }, (error, stdout, stderr) => {
         if (error && typeof error.code !== "number") reject(error);
@@ -71,6 +71,46 @@ function node(args: string[], extraEnv: NodeJS.ProcessEnv = {}) {
 
 const cli = (args: string[], env?: NodeJS.ProcessEnv) => node(["src/index.ts", ...args], env);
 const charges = () => readLedger(ledger).filter((row): row is SpendEntry => !("type" in row));
+const readAlerts = () => fs.readFileSync(path.join(dir, ".config", "dataforseo-cli", "alerts.log"), "utf8")
+  .trim().split("\n").map((line) => JSON.parse(line));
+
+function python(ceiling: string, cost: string, caller: string, hold = false, extraEnv: NodeJS.ProcessEnv = {}) {
+  const script = `
+import os
+import sys
+import time
+from pathlib import Path
+from dfs_guard import SpendLimitError, guarded_call
+
+def send(url):
+    root = Path.home()
+    (root / "python-request").touch()
+    if os.environ.get("DFS_HOLD") == "true":
+        deadline = time.monotonic() + 8
+        while not (root / "release-python").exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Mock was not released")
+            time.sleep(0.02)
+    return {"cost": float(sys.argv[2])}
+
+try:
+    guarded_call(sys.argv[4], send, ceiling=sys.argv[1], caller=sys.argv[3])
+except SpendLimitError as error:
+    print(error, file=sys.stderr)
+    sys.exit(4)
+`;
+  return new Promise<{ code: number; stderr: string }>((resolve, reject) => {
+    execFile("python3", ["-c", script, ceiling, cost, caller, endpoint], {
+      env: { ...process.env, HOME: dir, PYTHONPATH: path.resolve("python"), PYTHONDONTWRITEBYTECODE: "1",
+        DATAFORSEO_LEDGER: ledger, DATAFORSEO_DAILY_CAP: "99", DATAFORSEO_LEDGER_SSH: undefined,
+        DFS_HOLD: String(hold), ...extraEnv },
+      timeout: 12_000,
+    }, (error, _stdout, stderr) => {
+      if (error && typeof error.code !== "number") reject(error);
+      else resolve({ code: error ? error.code as number : 0, stderr });
+    });
+  });
+}
 
 describe("shared spend ledger", () => {
   it("appends complete records from two processes", async () => {
@@ -105,6 +145,17 @@ describe("shared spend ledger", () => {
       { timestamp: "2026-12-08T23:00:00Z", endpoint, cost: 1, caller: "current", cached: false },
     ];
     expect(spentOn(entries, "2026-12-09")).toBe(spendUnits(1));
+    const pending = {
+      type: "reservation" as const, id: "midnight", estimate: 2, pid: process.pid,
+      timestamp: "2026-12-08T22:59:00Z", endpoint, caller: "overnight",
+    };
+    const afterMidnight = new Date("2026-12-08T23:01:00Z");
+    expect(budgetSpend([...entries, pending], afterMidnight)).toBe(spendUnits(3));
+    const settled = {
+      timestamp: afterMidnight.toISOString(), endpoint, caller: "overnight",
+      cost: 1.5, cached: false, reservationId: pending.id,
+    };
+    expect(budgetSpend([...entries, pending, settled], afterMidnight)).toBe(spendUnits(2.5));
   });
 
   it("refuses a concurrent request with exit 4 before sending it", async () => {
@@ -116,7 +167,7 @@ describe("shared spend ledger", () => {
     expect(results.map((result) => result.code).sort()).toEqual([0, 4]);
     expect(results.find((result) => result.code === 4)?.stderr).toContain(
       "Spent today $0.750000, daily cap $1 (Europe/Stockholm)");
-    expect(results.find((result) => result.code === 4)?.stderr).toContain("DATAFORSEO_DAILY_CAP");
+    expect(results.find((result) => result.code === 4)?.stderr).toContain('"spend_usd":0.75');
     expect(fs.readFileSync(path.join(dir, "requests"), "utf8")).toBe("POST\n");
     expect(charges()).toEqual([{
       timestamp: expect.any(String), endpoint, cost: 0.75, caller: expect.stringMatching(/^stage-/), cached: false,
@@ -124,6 +175,100 @@ describe("shared spend ledger", () => {
     }]);
     expect(spentOn(readLedger(ledger), spendDay(new Date(charges()[0].timestamp)))).toBe(spendUnits(0.75));
   }, 12_000);
+
+  it("requires a tag for charged requests and accepts --caller anywhere on the command line", async () => {
+    const args = ["api", endpoint, "keyword=test", "--no-cache"];
+    const missing = await cli(args, { DATAFORSEO_CALLER: "  " });
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toContain("require --caller <tag> or DATAFORSEO_CALLER");
+    expect(fs.existsSync(ledger)).toBe(false);
+    const tagged = await cli([...args, "--caller", "  explicit "], { DATAFORSEO_CALLER: "env-tag" });
+    expect(tagged.code).toBe(0);
+    expect(charges()).toMatchObject([{ caller: "explicit", cost: 0.75 }]);
+  }, 12_000);
+
+  it("runs free account calls untagged even at a zero cap", async () => {
+    const env = { DATAFORSEO_CALLER: undefined, DATAFORSEO_DAILY_CAP: "0" };
+    expect((await cli(["balance"], env)).code).toBe(0);
+    expect((await cli(["api", "appendix/user_data"], env)).code).toBe(0);
+    expect(charges()).toMatchObject([{ caller: "free", cost: 0 }, { caller: "free", cost: 0 }]);
+    expect(fs.existsSync(path.join(dir, ".config", "dataforseo-cli", "alerts.log"))).toBe(false);
+  }, 12_000);
+
+  it("shares the hard $3 cap and deduplicates alerts across Python and the CLI", async () => {
+    const args = ["--caller", "same-team", "api", endpoint, "keyword=bridge", "--no-cache"];
+    const pythonCall = python("2.25", "2.25", "python-worker", true);
+    try {
+      await vi.waitFor(() => expect(fs.existsSync(path.join(dir, "python-request"))).toBe(true));
+      const env = { DATAFORSEO_DAILY_CAP: "99" };
+      expect((await cli(args, env)).code).toBe(0);
+      const refused = await cli(args, env);
+      expect(refused.code).toBe(4);
+      expect(refused.stderr).toContain('"spend_usd":3');
+      expect(refused.stderr).toContain('"cap_usd":3');
+      fs.unlinkSync(path.join(dir, "python-request"));
+      const pythonRefused = await python("0.01", "0.01", "same-team");
+      expect(pythonRefused.code).toBe(4);
+      expect(pythonRefused.stderr).not.toContain('"spend_usd"');
+      expect(fs.existsSync(path.join(dir, "python-request"))).toBe(false);
+      expect(readAlerts()).toEqual([{
+        timestamp: expect.any(String), day: spendDay(new Date()), caller: "same-team",
+        endpoint, spend_usd: 3, cap_usd: 3,
+      }]);
+    } finally {
+      fs.writeFileSync(path.join(dir, "release-python"), "");
+      expect(await pythonCall).toMatchObject({ code: 0, stderr: "" });
+    }
+    expect(charges().map(({ caller, cost }) => [caller, cost])).toEqual([["same-team", 0.75], ["python-worker", 2.25]]);
+    expect(fs.readFileSync(path.join(dir, "requests"), "utf8")).toBe("POST\n");
+  }, 15_000);
+
+  it("lets a Python cap refusal alert first and suppresses the CLI duplicate", async () => {
+    fs.writeFileSync(ledger, JSON.stringify({
+      timestamp: new Date().toISOString(), caller: "legacy", endpoint, cost: 3, cached: false,
+    }) + "\n");
+    const refused = await python("0.75", "0.75", "same-team");
+    expect(refused.code).toBe(4);
+    expect(refused.stderr).toContain('"spend_usd":3');
+    const repeated = await cli(["api", endpoint, "keyword=bridge", "--caller", "same-team"]);
+    expect(repeated.code).toBe(4);
+    expect(repeated.stderr).not.toContain('"spend_usd"');
+    expect(readAlerts()).toHaveLength(1);
+  }, 12_000);
+
+  it("uses the authoritative ledger over SSH and stops before HTTP when SSH fails", async () => {
+    const bin = path.join(dir, "bin");
+    const host = path.join(dir, "host");
+    const remoteLedger = path.join(host, ".config", "dataforseo-cli", "spend-ledger.jsonl");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "ssh"), `#!/bin/sh
+if [ "$DFS_MOCK_SSH_DOWN" = "yes" ]; then exit 255; fi
+unset DATAFORSEO_LEDGER_SSH DATAFORSEO_LEDGER DATAFORSEO_DAILY_CAP
+export HOME="$DFS_MOCK_SSH_HOME" PYTHONDONTWRITEBYTECODE=1
+exec python3 "$DFS_MOCK_SSH_GUARD"
+`, { mode: 0o700 });
+    const remoteEnv = {
+      PATH: bin + path.delimiter + process.env.PATH,
+      DFS_MOCK_SSH_HOME: host,
+      DFS_MOCK_SSH_GUARD: path.resolve("python/dfs_guard.py"),
+      DATAFORSEO_LEDGER_SSH: "box",
+    };
+    expect((await python("2.25", "2.25", "mac-python", false, remoteEnv)).code).toBe(0);
+    const args = ["api", endpoint, "keyword=bridge", "--caller", "mac-cli", "--no-cache"];
+    expect((await cli(args, remoteEnv)).code).toBe(0);
+    const refused = await cli(args, remoteEnv);
+    expect(refused.code).toBe(4);
+    expect(refused.stderr).toContain('"spend_usd":3');
+    expect(readLedger(remoteLedger).filter((row) => "cost" in row)).toMatchObject([
+      { caller: "mac-python", cost: 2.25 }, { caller: "mac-cli", cost: 0.75 },
+    ]);
+    expect((await cli(["spend"], remoteEnv)).stdout).toContain("\n" + ["today", spendDay(new Date()), 3].join("\t"));
+    const unavailable = await cli(args, { ...remoteEnv, DFS_MOCK_SSH_DOWN: "yes" });
+    expect(unavailable.code).toBe(1);
+    expect(unavailable.stderr).toContain("shared ledger SSH failed");
+    expect(fs.existsSync(ledger)).toBe(false);
+    expect(fs.readFileSync(path.join(dir, "requests"), "utf8")).toBe("POST\n");
+  }, 15_000);
 
   it("lets two processes overlap their HTTP requests when both fit the cap", async () => {
     const results = await Promise.all(["one", "two"].map((caller) =>
@@ -234,11 +379,11 @@ describe("shared spend ledger", () => {
   it("uses a cached response after reaching the cap", async () => {
     const args = ["api", endpoint, "keyword=reused"];
     expect((await cli(args, { DATAFORSEO_DAILY_CAP: "0.75" })).code).toBe(0);
-    const result = await cli(args, { DATAFORSEO_DAILY_CAP: "0.75" });
+    const result = await cli(args, { DATAFORSEO_DAILY_CAP: "0.75", DATAFORSEO_CALLER: undefined });
     expect(result.code).toBe(0);
     expect(result.stderr).toContain("cost=$0.0000");
     expect(result.stderr).toContain("cached=yes");
-    expect(charges()).toMatchObject([{ caller: process.cwd(), cost: 0.75 }]);
+    expect(charges()).toMatchObject([{ caller: "test-run", cost: 0.75 }]);
     expect(fs.readFileSync(path.join(dir, "requests"), "utf8")).toBe("POST\n");
   }, 12_000);
 
