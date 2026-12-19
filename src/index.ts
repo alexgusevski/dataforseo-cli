@@ -4,6 +4,8 @@ import { setCredentials, checkCredentials } from "./config";
 import { registerAll } from "./commands";
 
 const program = new Command();
+// commander 13+ errors on excess arguments by default; commander 12 ignored them. Keep the old behaviour.
+program.allowExcessArguments();
 
 program
   .name("dataforseo-cli")
