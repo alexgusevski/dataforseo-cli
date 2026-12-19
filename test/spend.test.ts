@@ -24,7 +24,6 @@ beforeEach(() => {
   preload = path.join(dir, "mock.cjs");
   fs.writeFileSync(preload, `
     require("os").homedir = () => process.env.DFS_TEST_DIR;
-    require(${JSON.stringify(path.resolve("src/config.ts"))}).getAuthHeader = () => "";
     const fs = require("fs");
     const price = ${JSON.stringify(prices)};
     global.fetch = async (url, opts) => {
@@ -50,6 +49,9 @@ beforeEach(() => {
       });
     };
   `);
+  // Fake credentials: tsx exports are read-only, so stubbing getAuthHeader is not possible.
+  fs.mkdirSync(path.join(dir, ".config", "dataforseo-cli"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".config", "dataforseo-cli", "config.json"), JSON.stringify({ login: "test", password: "test" }));
   const cache = path.join(dir, ".cache", "dataforseo-cli");
   fs.mkdirSync(cache, { recursive: true });
   fs.writeFileSync(path.join(cache, "prices.json"), JSON.stringify(prices));
@@ -61,7 +63,7 @@ function node(args: string[], extraEnv: NodeJS.ProcessEnv = {}) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const env = { ...process.env, DFS_TEST_DIR: dir, DATAFORSEO_LEDGER: ledger, DATAFORSEO_DAILY_CAP: "5",
       DATAFORSEO_RUN_CAP: undefined, DATAFORSEO_LEDGER_SSH: undefined, DATAFORSEO_CALLER: "test-run", ...extraEnv };
-    execFile(process.execPath, ["-r", "ts-node/register/transpile-only", "-r", preload, ...args],
+    execFile(process.execPath, ["-r", "tsx/cjs", "-r", preload, ...args],
       { env, timeout: 10_000 }, (error, stdout, stderr) => {
         if (error && typeof error.code !== "number") reject(error);
         else resolve({ code: error ? error.code as number : 0, stdout, stderr });
